@@ -80,6 +80,16 @@ cmd_db() {
   compose up -d db
 }
 
+cmd_api() {
+  require_docker
+  # Make sure MySQL is up (no-op if it already is), then rebuild and recreate only
+  # the API container; admin, frontend and the DB are left untouched.
+  compose up -d --wait db
+  info "Rebuilding and restarting only the API…"
+  compose up -d --build -V --force-recreate --no-deps api
+  info "API restarting on http://localhost:3000 — follow it with: ./bv logs api"
+}
+
 cmd_down() {
   require_docker
   info "Stopping all containers (DB data is kept)…"
@@ -215,6 +225,7 @@ ${BOLD}Usage:${RESET} ./bv [command]    (no command = interactive menu)
 ${BOLD}Local${RESET}
   up                      Start everything (dev, hot reload)
   db                      Start only MySQL
+  api                     Rebuild + restart only the backend (API)
   down                    Stop all containers (keeps DB data)
   status                  Show container status
   logs [service]          Follow logs (db|api|admin|frontend)
@@ -245,23 +256,24 @@ ${BOLD}Babyvora${RESET}
  ${DIM}── Local ──────────────────────────${RESET}
    1) Start everything (dev, hot reload)
    2) Start only DB
-   3) Stop
-   4) Status
-   5) Logs
-   6) Shell into container
-   7) Rebuild images
+   3) Restart only backend (API)
+   4) Stop
+   5) Status
+   6) Logs
+   7) Shell into container
+   8) Rebuild images
  ${DIM}── Database ───────────────────────${RESET}
-   8) Run migrations
-   9) Generate migration
-  10) Backup DB
-  11) Restore DB from backup
+   9) Run migrations
+  10) Generate migration
+  11) Backup DB
+  12) Restore DB from backup
  ${DIM}── Deploy ─────────────────────────${RESET}
-  12) Build production images
-  13) Deploy backend + admin ${DIM}(not configured)${RESET}
-  14) Deploy status / prod logs ${DIM}(not configured)${RESET}
+  13) Build production images
+  14) Deploy backend + admin ${DIM}(not configured)${RESET}
+  15) Deploy status / prod logs ${DIM}(not configured)${RESET}
  ${DIM}── Mobile (native) ────────────────${RESET}
-  15) Build web + cap sync iOS
-  16) Open in Xcode
+  16) Build web + cap sync iOS
+  17) Open in Xcode
 
    q) Quit
 EOF
@@ -270,20 +282,21 @@ EOF
   case "$choice" in
     1) cmd_up ;;
     2) cmd_db ;;
-    3) cmd_down ;;
-    4) cmd_status ;;
-    5) cmd_logs ;;
-    6) cmd_shell ;;
-    7) cmd_rebuild ;;
-    8) cmd_migrate ;;
-    9) cmd_migration_generate ;;
-    10) cmd_backup ;;
-    11) cmd_restore ;;
-    12) cmd_build_prod ;;
-    13) cmd_deploy ;;
-    14) cmd_deploy_status ;;
-    15) cmd_mobile_build ;;
-    16) cmd_xcode ;;
+    3) cmd_api ;;
+    4) cmd_down ;;
+    5) cmd_status ;;
+    6) cmd_logs ;;
+    7) cmd_shell ;;
+    8) cmd_rebuild ;;
+    9) cmd_migrate ;;
+    10) cmd_migration_generate ;;
+    11) cmd_backup ;;
+    12) cmd_restore ;;
+    13) cmd_build_prod ;;
+    14) cmd_deploy ;;
+    15) cmd_deploy_status ;;
+    16) cmd_mobile_build ;;
+    17) cmd_xcode ;;
     q|Q|"") exit 0 ;;
     *) die "Unknown choice: $choice" ;;
   esac
@@ -296,6 +309,7 @@ main() {
     "") menu ;;
     up) cmd_up ;;
     db) cmd_db ;;
+    api) cmd_api ;;
     down) cmd_down ;;
     status|ps) cmd_status ;;
     logs) cmd_logs "$@" ;;

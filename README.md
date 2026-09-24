@@ -23,6 +23,8 @@ Babyvora/
 ./bv              # interactive menu
 ./bv up           # or run a command directly
 ./bv help         # list of commands
+./bv api          # rebuild + restart only the backend (DB is started if needed;
+                  # admin and mobile web keep running)
 ```
 
 Tip: `alias bv="$HOME/Documents/Projects/Babyvora/babyvora-deploy/bv"` so it works from any folder.
