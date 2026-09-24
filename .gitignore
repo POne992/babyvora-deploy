@@ -1,0 +1,5 @@
+# DB dumps contain users' and babies' data — never commit them.
+backups/
+.env
+.env.*
+.DS_Store

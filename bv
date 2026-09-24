@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+# Babyvora dev/ops helper.
+#   ./bv            interactive menu
+#   ./bv <command>  run one command directly (./bv help for the list)
+set -euo pipefail
+
+DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(dirname "$DEPLOY_DIR")"
+BACKEND_DIR="$ROOT_DIR/babyvora-backend"
+ADMIN_DIR="$ROOT_DIR/babyvora-admin"
+FRONTEND_DIR="$ROOT_DIR/babyvora-frontend"
+BACKUP_DIR="$DEPLOY_DIR/backups"
+DEV_ENV="$BACKEND_DIR/.env.dev"
+SERVICES="db api admin frontend"
+
+if [ -t 1 ]; then
+  BOLD=$'\e[1m'; DIM=$'\e[2m'; RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; RESET=$'\e[0m'
+else
+  BOLD=""; DIM=""; RED=""; GREEN=""; YELLOW=""; RESET=""
+fi
+
+info() { printf '%s\n' "${GREEN}==>${RESET} $*"; }
+warn() { printf '%s\n' "${YELLOW}!!${RESET} $*"; }
+die()  { printf '%s\n' "${RED}xx${RESET} $*" >&2; exit 1; }
+
+compose() {
+  [ -f "$DEV_ENV" ] || die "Missing $DEV_ENV — the stack reads DB credentials from it."
+  docker compose -f "$DEPLOY_DIR/compose.yml" --env-file "$DEV_ENV" "$@"
+}
+
+require_docker() {
+  docker info >/dev/null 2>&1 || die "Docker isn't running. Start Docker Desktop and try again."
+}
+
+db_running() {
+  [ -n "$(compose ps --status running -q db 2>/dev/null)" ]
+}
+
+pick_service() {
+  local svc
+  if [ -n "${1:-}" ]; then echo "$1"; return; fi
+  PS3="Service: "
+  select svc in $SERVICES; do
+    [ -n "$svc" ] && { echo "$svc"; return; }
+  done
+}
+
+confirm() {
+  local answer
+  read -r -p "$1 Type 'yes' to continue: " answer
+  [ "$answer" = "yes" ] || die "Cancelled."
+}
+
+backend_has_script() {
+  grep -q "\"$1\"[[:space:]]*:" "$BACKEND_DIR/package.json"
+}
+
+# ---------------------------------------------------------------- local
+
+cmd_up() {
+  require_docker
+  info "Building and starting db, api, admin, frontend…"
+  # -V recreates the node_modules volumes so they match the freshly built image
+  # (otherwise a new package.json dependency would be missing until manual cleanup).
+  compose up -d --build -V
+  cat <<EOF
+
+  ${BOLD}API${RESET}        http://localhost:3000   (LAN: http://<this-mac-ip>:3000)
+  ${BOLD}Admin${RESET}      http://localhost:4200
+  ${BOLD}Mobile web${RESET} http://localhost:8100
+  ${BOLD}MySQL${RESET}      127.0.0.1:${DB_HOST_PORT:-3307}
+
+  ${DIM}Angular dev servers take ~30s to compile on first start — check with: ./bv logs admin${RESET}
+EOF
+}
+
+cmd_db() {
+  require_docker
+  info "Starting only MySQL on 127.0.0.1:${DB_HOST_PORT:-3307}…"
+  compose up -d db
+}
+
+cmd_down() {
+  require_docker
+  info "Stopping all containers (DB data is kept)…"
+  compose down
+}
+
+cmd_status() {
+  require_docker
+  compose ps
+}
+
+cmd_logs() {
+  require_docker
+  local svc; svc="$(pick_service "${1:-}")"
+  compose logs -f --tail 200 "$svc"
+}
+
+cmd_shell() {
+  require_docker
+  local svc; svc="$(pick_service "${1:-}")"
+  if [ "$svc" = "db" ]; then
+    # Password comes from the container's env, so it never appears in the host's process list.
+    compose exec db sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot "$MYSQL_DATABASE"'
+  else
+    compose exec "$svc" sh
+  fi
+}
+
+cmd_rebuild() {
+  require_docker
+  info "Rebuilding dev images from scratch…"
+  compose build --pull --no-cache
+  info "Done. Run './bv up' to start with the new images."
+}
+
+# ---------------------------------------------------------------- database
+
+cmd_migrate() {
+  require_docker
+  backend_has_script "migration:run" || {
+    warn "Migrations aren't set up yet — the backend still uses TypeORM 'synchronize: true'."
+    warn "Once babyvora-backend has a 'migration:run' npm script, this command will run it."
+    return 0
+  }
+  db_running || die "DB isn't running. Start it with './bv up' or './bv db'."
+  info "Backing up before migrating…"
+  cmd_backup
+  compose run --rm api npm run migration:run
+}
+
+cmd_migration_generate() {
+  require_docker
+  backend_has_script "migration:generate" || {
+    warn "Migrations aren't set up yet — the backend still uses TypeORM 'synchronize: true'."
+    warn "Once babyvora-backend has a 'migration:generate' npm script, this command will run it."
+    return 0
+  }
+  local name="${1:-}"
+  [ -n "$name" ] || read -r -p "Migration name (e.g. AddBathLog): " name
+  [ -n "$name" ] || die "A migration name is required."
+  compose run --rm api npm run migration:generate -- "src/database/migrations/$name"
+}
+
+cmd_backup() {
+  require_docker
+  db_running || die "DB isn't running. Start it with './bv up' or './bv db'."
+  mkdir -p "$BACKUP_DIR"
+  chmod 700 "$BACKUP_DIR"
+  local file
+  file="$BACKUP_DIR/babyvora-$(date +%Y%m%d-%H%M%S).sql"
+  # Create the file private first — dumps contain babies' health data.
+  ( umask 077; compose exec -T db sh -c \
+      'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqldump -uroot --single-transaction --routines --triggers "$MYSQL_DATABASE"' \
+      > "$file" ) || { rm -f "$file"; die "Backup failed."; }
+  info "Backup written to ${file#"$DEPLOY_DIR"/}"
+}
+
+cmd_restore() {
+  require_docker
+  db_running || die "DB isn't running. Start it with './bv db' first."
+  local file="${1:-}"
+  if [ -z "$file" ]; then
+    [ -d "$BACKUP_DIR" ] && [ -n "$(ls -A "$BACKUP_DIR" 2>/dev/null)" ] \
+      || die "No backups in backups/. Pass a .sql file: ./bv restore path/to/dump.sql"
+    PS3="Restore which backup? "
+    select file in $(ls -1t "$BACKUP_DIR"/*.sql); do
+      [ -n "$file" ] && break
+    done
+  fi
+  [ -f "$file" ] || die "File not found: $file"
+  warn "This overwrites tables in the local dev database with $(basename "$file")."
+  confirm "Continue?"
+  compose exec -T db sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot "$MYSQL_DATABASE"' < "$file"
+  info "Restored. Restart the API if it's running: docker compose restart api (or ./bv up)."
+}
+
+# ---------------------------------------------------------------- deploy
+
+cmd_build_prod() {
+  require_docker
+  info "Building production images (babyvora-api:local, babyvora-admin:local)…"
+  docker build --target prod -t babyvora-api:local "$BACKEND_DIR"
+  docker build --target prod -t babyvora-admin:local "$ADMIN_DIR"
+  info "Production images built."
+}
+
+cmd_deploy() {
+  warn "Deploy isn't configured yet — no server has been chosen."
+  warn "See README.md > Deploy for what needs to be decided."
+}
+
+cmd_deploy_status() {
+  cmd_deploy
+}
+
+# ---------------------------------------------------------------- mobile (native, not Docker)
+
+cmd_mobile_build() {
+  info "Building web assets and syncing to iOS (runs natively, not in Docker)…"
+  ( cd "$FRONTEND_DIR" && npx ng build && npx cap sync ios )
+}
+
+cmd_xcode() {
+  ( cd "$FRONTEND_DIR" && npx cap open ios )
+}
+
+# ---------------------------------------------------------------- menu
+
+usage() {
+  cat <<EOF
+${BOLD}Usage:${RESET} ./bv [command]    (no command = interactive menu)
+
+${BOLD}Local${RESET}
+  up                      Start everything (dev, hot reload)
+  db                      Start only MySQL
+  down                    Stop all containers (keeps DB data)
+  status                  Show container status
+  logs [service]          Follow logs (db|api|admin|frontend)
+  shell [service]         Shell into a container (db opens a mysql prompt)
+  rebuild                 Rebuild dev images from scratch
+
+${BOLD}Database${RESET}
+  migrate                 Back up, then run pending migrations
+  migration:generate NAME Generate a migration from entity changes
+  backup                  Dump the dev DB to backups/
+  restore [file.sql]      Restore a dump into the dev DB
+
+${BOLD}Deploy${RESET}
+  build:prod              Build production images locally
+  deploy                  Deploy backend + admin (not configured yet)
+  deploy:status           Production status / logs (not configured yet)
+
+${BOLD}Mobile (native)${RESET}
+  mobile:build            Build web assets + cap sync iOS
+  xcode                   Open the iOS project in Xcode
+EOF
+}
+
+menu() {
+  cat <<EOF
+
+${BOLD}Babyvora${RESET}
+ ${DIM}── Local ──────────────────────────${RESET}
+   1) Start everything (dev, hot reload)
+   2) Start only DB
+   3) Stop
+   4) Status
+   5) Logs
+   6) Shell into container
+   7) Rebuild images
+ ${DIM}── Database ───────────────────────${RESET}
+   8) Run migrations
+   9) Generate migration
+  10) Backup DB
+  11) Restore DB from backup
+ ${DIM}── Deploy ─────────────────────────${RESET}
+  12) Build production images
+  13) Deploy backend + admin ${DIM}(not configured)${RESET}
+  14) Deploy status / prod logs ${DIM}(not configured)${RESET}
+ ${DIM}── Mobile (native) ────────────────${RESET}
+  15) Build web + cap sync iOS
+  16) Open in Xcode
+
+   q) Quit
+EOF
+  local choice
+  read -r -p "Choose: " choice
+  case "$choice" in
+    1) cmd_up ;;
+    2) cmd_db ;;
+    3) cmd_down ;;
+    4) cmd_status ;;
+    5) cmd_logs ;;
+    6) cmd_shell ;;
+    7) cmd_rebuild ;;
+    8) cmd_migrate ;;
+    9) cmd_migration_generate ;;
+    10) cmd_backup ;;
+    11) cmd_restore ;;
+    12) cmd_build_prod ;;
+    13) cmd_deploy ;;
+    14) cmd_deploy_status ;;
+    15) cmd_mobile_build ;;
+    16) cmd_xcode ;;
+    q|Q|"") exit 0 ;;
+    *) die "Unknown choice: $choice" ;;
+  esac
+}
+
+main() {
+  local cmd="${1:-}"
+  [ $# -gt 0 ] && shift
+  case "$cmd" in
+    "") menu ;;
+    up) cmd_up ;;
+    db) cmd_db ;;
+    down) cmd_down ;;
+    status|ps) cmd_status ;;
+    logs) cmd_logs "$@" ;;
+    shell) cmd_shell "$@" ;;
+    rebuild) cmd_rebuild ;;
+    migrate) cmd_migrate ;;
+    migration:generate) cmd_migration_generate "$@" ;;
+    backup) cmd_backup ;;
+    restore) cmd_restore "$@" ;;
+    build:prod) cmd_build_prod ;;
+    deploy) cmd_deploy ;;
+    deploy:status) cmd_deploy_status ;;
+    mobile:build) cmd_mobile_build ;;
+    xcode) cmd_xcode ;;
+    help|-h|--help) usage ;;
+    *) usage; die "Unknown command: $cmd" ;;
+  esac
+}
+
+main "$@"
