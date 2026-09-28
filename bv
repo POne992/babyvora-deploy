@@ -207,13 +207,29 @@ cmd_deploy_status() {
 
 # ---------------------------------------------------------------- mobile (native, not Docker)
 
+# Native commands inherit the terminal's Node, which may be older than the one
+# the frontend's .nvmrc pins (Angular 22 needs Node >= 24.15). Switch via nvm when available.
+# Call inside a subshell: cds into the frontend and switches the Node version.
+use_frontend_node() {
+  cd "$FRONTEND_DIR"
+  local nvm_sh="${NVM_DIR:-$HOME/.nvm}/nvm.sh"
+  if [[ -s "$nvm_sh" ]]; then
+    set +u
+    # shellcheck source=/dev/null
+    . "$nvm_sh"
+    nvm use >/dev/null || die "nvm couldn't switch to the Node in babyvora-frontend/.nvmrc — run: nvm install"
+    set -u
+  fi
+  info "Using Node $(node -v)"
+}
+
 cmd_mobile_build() {
   info "Building web assets and syncing to iOS (runs natively, not in Docker)…"
-  ( cd "$FRONTEND_DIR" && npx ng build && npx cap sync ios )
+  ( use_frontend_node && npx ng build && npx cap sync ios )
 }
 
 cmd_xcode() {
-  ( cd "$FRONTEND_DIR" && npx cap open ios )
+  ( use_frontend_node && npx cap open ios )
 }
 
 # ---------------------------------------------------------------- menu
