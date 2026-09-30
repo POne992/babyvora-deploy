@@ -1,6 +1,6 @@
 # CLAUDE.md — babyvora-deploy
 
-Docker Compose dev stack and the `bv` ops script for the Babyvora workspace. Sibling repos are referenced as `../babyvora-backend`, `../babyvora-admin`, `../babyvora-frontend`; their Dockerfiles (with `dev` / `prod` targets) live in those repos. Workspace-wide privacy rules are in the parent `CLAUDE.md`.
+Docker Compose dev stack and the `bv` ops script for the Babyvora workspace. Sibling repos are referenced as `../babyvora-backend`, `../babyvora-admin`, `../babyvora-frontend`, `../babyvora-website`; their Dockerfiles (with `dev` / `prod` targets) live in those repos. Workspace-wide privacy rules are in the parent `CLAUDE.md`.
 
 - `bv` is plain bash that must run on macOS's bash 3.2 (no associative arrays, `mapfile`, `${var,,}`). Every command is available both from the numbered menu and as `./bv <command>`. When you add a command, update `menu`, `main`, `usage` and README together.
 - Always call compose through the `compose()` helper: it passes `--env-file ../babyvora-backend/.env.dev`, which is the single source of DB credentials.

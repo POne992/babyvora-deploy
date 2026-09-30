@@ -11,7 +11,7 @@ ADMIN_DIR="$ROOT_DIR/babyvora-admin"
 FRONTEND_DIR="$ROOT_DIR/babyvora-frontend"
 BACKUP_DIR="$DEPLOY_DIR/backups"
 DEV_ENV="$BACKEND_DIR/.env.dev"
-SERVICES="db api admin frontend"
+SERVICES="db api admin frontend website"
 
 if [ -t 1 ]; then
   BOLD=$'\e[1m'; DIM=$'\e[2m'; RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; RESET=$'\e[0m'
@@ -30,6 +30,27 @@ compose() {
 
 require_docker() {
   docker info >/dev/null 2>&1 || die "Docker isn't running. Start Docker Desktop and try again."
+}
+
+# Anonymous volumes (node_modules, .angular) mounted by this project's containers.
+anon_volumes() {
+  local ids
+  ids="$(compose ps -a -q "$@" 2>/dev/null)"
+  [ -n "$ids" ] || return 0
+  # shellcheck disable=SC2086
+  docker inspect $ids --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\n"}}{{end}}{{end}}' \
+    | grep -E '^[0-9a-f]{64}$' || true
+}
+
+# `up -V` gives containers fresh anonymous volumes but never deletes the old ones,
+# so they pile up (GBs of node_modules) until Docker runs out of space. Remove the
+# given volumes that no container uses any more.
+remove_orphaned_volumes() {
+  local v
+  for v in "$@"; do
+    [ -z "$(docker ps -a -q --filter volume="$v")" ] && docker volume rm "$v" >/dev/null 2>&1
+  done
+  return 0
 }
 
 db_running() {
@@ -59,15 +80,20 @@ backend_has_script() {
 
 cmd_up() {
   require_docker
-  info "Building and starting db, api, admin, frontend…"
+  info "Building and starting db, api, admin, frontend, website…"
   # -V recreates the node_modules volumes so they match the freshly built image
   # (otherwise a new package.json dependency would be missing until manual cleanup).
+  local old_volumes
+  old_volumes="$(anon_volumes)"
   compose up -d --build -V
+  # shellcheck disable=SC2086
+  remove_orphaned_volumes $old_volumes
   cat <<EOF
 
   ${BOLD}API${RESET}        http://localhost:3000   (LAN: http://<this-mac-ip>:3000)
   ${BOLD}Admin${RESET}      http://localhost:4200
   ${BOLD}Mobile web${RESET} http://localhost:8100
+  ${BOLD}Website${RESET}    http://localhost:4321
   ${BOLD}MySQL${RESET}      127.0.0.1:${DB_HOST_PORT:-3307}
 
   ${DIM}Angular dev servers take ~30s to compile on first start — check with: ./bv logs admin${RESET}
@@ -83,10 +109,14 @@ cmd_db() {
 cmd_api() {
   require_docker
   # Make sure MySQL is up (no-op if it already is), then rebuild and recreate only
-  # the API container; admin, frontend and the DB are left untouched.
+  # the API container; admin, frontend, website and the DB are left untouched.
   compose up -d --wait db
   info "Rebuilding and restarting only the API…"
+  local old_volumes
+  old_volumes="$(anon_volumes api)"
   compose up -d --build -V --force-recreate --no-deps api
+  # shellcheck disable=SC2086
+  remove_orphaned_volumes $old_volumes
   info "API restarting on http://localhost:3000 — follow it with: ./bv logs api"
 }
 
@@ -244,7 +274,7 @@ ${BOLD}Local${RESET}
   api                     Rebuild + restart only the backend (API)
   down                    Stop all containers (keeps DB data)
   status                  Show container status
-  logs [service]          Follow logs (db|api|admin|frontend)
+  logs [service]          Follow logs (db|api|admin|frontend|website)
   shell [service]         Shell into a container (db opens a mysql prompt)
   rebuild                 Rebuild dev images from scratch
 

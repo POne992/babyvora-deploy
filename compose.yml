@@ -67,5 +67,16 @@ services:
     depends_on:
       - api
 
+  # Static marketing site; independent of the API.
+  website:
+    build:
+      context: ../babyvora-website
+      target: dev
+    volumes:
+      - ../babyvora-website:/app
+      - /app/node_modules
+    ports:
+      - "4321:4321"
+
 volumes:
   db-data:

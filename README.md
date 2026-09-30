@@ -8,6 +8,7 @@ Babyvora/
 ├── babyvora-backend/    NestJS API        (Dockerfile: dev + prod targets)
 ├── babyvora-admin/      Angular admin     (Dockerfile: dev + prod targets, nginx)
 ├── babyvora-frontend/   Ionic mobile app  (Dockerfile: dev target only, browser preview)
+├── babyvora-website/    Astro public site (Dockerfile: dev + prod targets, nginx)
 └── babyvora-deploy/     this repo: compose.yml, bv, backups/
 ```
 
@@ -24,7 +25,7 @@ Babyvora/
 ./bv up           # or run a command directly
 ./bv help         # list of commands
 ./bv api          # rebuild + restart only the backend (DB is started if needed;
-                  # admin and mobile web keep running)
+                  # admin, mobile web and website keep running)
 ```
 
 Tip: `alias bv="$HOME/Documents/Projects/Babyvora/babyvora-deploy/bv"` so it works from any folder.
@@ -34,6 +35,7 @@ Tip: `alias bv="$HOME/Documents/Projects/Babyvora/babyvora-deploy/bv"` so it wor
 | API        | http://localhost:3000   | Also on the LAN IP, so a phone can reach it          |
 | Admin      | http://localhost:4200   | `ng serve` with hot reload                           |
 | Mobile web | http://localhost:8100   | Browser preview of the Ionic app                     |
+| Website    | http://localhost:4321   | `astro dev` with hot reload (public marketing site)  |
 | MySQL      | 127.0.0.1:3307          | Loopback only; `DB_HOST_PORT=xxxx ./bv up` to change |
 
 ## How config works
