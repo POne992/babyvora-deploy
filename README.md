@@ -68,7 +68,10 @@ the containers (Linux builds of native modules like `bcrypt`), so after changing
 
 ## Backups
 
-`./bv backup` writes `backups/babyvora-<timestamp>.sql` (mode 600, gitignored).
+`./bv backup` writes `backups/babyvora-<timestamp>.sql` plus
+`backups/babyvora-<timestamp>.uploads.tar.gz` (the `uploads` volume: diaper photos,
+which live on disk, not in the DB). Both are mode 600 and gitignored.
+`./bv restore` restores the matching photo archive along with the dump when one exists.
 They contain users' and babies' data: keep them local, never commit or share them.
 `./bv migrate` always takes a backup first.
 

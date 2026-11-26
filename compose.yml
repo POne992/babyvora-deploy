@@ -30,10 +30,14 @@ services:
       # Inside the compose network the DB is "db", not localhost.
       DATABASE_HOST: db
       DATABASE_PORT: "3306"
+      # Diaper photos (babies' health data). Outside the bind-mounted source so
+      # they never land in the backend repo; ./bv backup archives this volume.
+      UPLOAD_DIR: /data/uploads
     volumes:
       - ../babyvora-backend:/app
       # Keep the image's Linux node_modules (bcrypt is native) instead of the Mac one.
       - /app/node_modules
+      - uploads:/data/uploads
     ports:
       # All interfaces so a phone on the LAN can reach the API.
       - "3000:3000"
@@ -80,3 +84,4 @@ services:
 
 volumes:
   db-data:
+  uploads:

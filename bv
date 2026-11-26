@@ -183,18 +183,30 @@ cmd_migration_generate() {
   compose run --rm api npm run migration:generate -- "src/database/migrations/$name"
 }
 
+# Runs a command in a throwaway api container with the uploads volume mounted,
+# whether or not the stack is up.
+uploads_run() {
+  compose run --rm --no-deps -T --entrypoint "" api "$@"
+}
+
 cmd_backup() {
   require_docker
   db_running || die "DB isn't running. Start it with './bv up' or './bv db'."
   mkdir -p "$BACKUP_DIR"
   chmod 700 "$BACKUP_DIR"
-  local file
-  file="$BACKUP_DIR/babyvora-$(date +%Y%m%d-%H%M%S).sql"
+  local stamp file uploads
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  file="$BACKUP_DIR/babyvora-$stamp.sql"
+  uploads="$BACKUP_DIR/babyvora-$stamp.uploads.tar.gz"
   # Create the file private first — dumps contain babies' health data.
   ( umask 077; compose exec -T db sh -c \
       'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqldump -uroot --single-transaction --routines --triggers "$MYSQL_DATABASE"' \
       > "$file" ) || { rm -f "$file"; die "Backup failed."; }
   info "Backup written to ${file#"$DEPLOY_DIR"/}"
+  # Uploaded photos (diaper photos) live in the uploads volume, not the DB.
+  ( umask 077; uploads_run tar -czf - -C /data/uploads . > "$uploads" ) \
+    || { rm -f "$uploads"; die "Backing up uploaded photos failed (the DB dump was kept)."; }
+  info "Photos written to ${uploads#"$DEPLOY_DIR"/}"
 }
 
 cmd_restore() {
@@ -210,9 +222,19 @@ cmd_restore() {
     done
   fi
   [ -f "$file" ] || die "File not found: $file"
+  local uploads="${file%.sql}.uploads.tar.gz"
   warn "This overwrites tables in the local dev database with $(basename "$file")."
+  if [ -f "$uploads" ]; then
+    warn "It also replaces all uploaded photos with $(basename "$uploads")."
+  else
+    warn "No matching photo archive ($(basename "$uploads")); uploaded photos are left as they are."
+  fi
   confirm "Continue?"
   compose exec -T db sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot "$MYSQL_DATABASE"' < "$file"
+  if [ -f "$uploads" ]; then
+    uploads_run sh -c 'find /data/uploads -mindepth 1 -delete && tar -xzf - -C /data/uploads' < "$uploads" \
+      || die "Restoring uploaded photos failed (the DB was restored)."
+  fi
   info "Restored. Restart the API if it's running: docker compose restart api (or ./bv up)."
 }
 
@@ -281,8 +303,8 @@ ${BOLD}Local${RESET}
 ${BOLD}Database${RESET}
   migrate                 Back up, then run pending migrations
   migration:generate NAME Generate a migration from entity changes
-  backup                  Dump the dev DB to backups/
-  restore [file.sql]      Restore a dump into the dev DB
+  backup                  Dump the dev DB and uploaded photos to backups/
+  restore [file.sql]      Restore a dump (and its photo archive) into the dev DB
 
 ${BOLD}Deploy${RESET}
   build:prod              Build production images locally
@@ -311,7 +333,7 @@ ${BOLD}Babyvora${RESET}
  ${DIM}── Database ───────────────────────${RESET}
    9) Run migrations
   10) Generate migration
-  11) Backup DB
+  11) Backup DB + photos
   12) Restore DB from backup
  ${DIM}── Deploy ─────────────────────────${RESET}
   13) Build production images
