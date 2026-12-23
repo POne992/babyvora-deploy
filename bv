@@ -13,6 +13,12 @@ BACKUP_DIR="$DEPLOY_DIR/backups"
 DEV_ENV="$BACKEND_DIR/.env.dev"
 SERVICES="db api admin frontend website"
 
+# Staging: the PoneDev home server, Tailscale only (see README > Staging).
+STAGING_HOST="${BV_STAGING_HOST:-ponedev@100.97.103.40}"
+STAGING_STACK=/opt/ponedev/stacks/babyvora
+STAGING_DATA=/opt/ponedev/data/babyvora
+STAGING_BACKUPS=/opt/ponedev/backups/babyvora
+
 if [ -t 1 ]; then
   BOLD=$'\e[1m'; DIM=$'\e[2m'; RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; RESET=$'\e[0m'
 else
@@ -249,12 +255,180 @@ cmd_build_prod() {
 }
 
 cmd_deploy() {
-  warn "Deploy isn't configured yet — no server has been chosen."
+  warn "Production deploy isn't configured yet — no server has been chosen."
+  warn "For the Tailscale staging server use: ./bv deploy:staging"
   warn "See README.md > Deploy for what needs to be decided."
 }
 
 cmd_deploy_status() {
   cmd_deploy
+}
+
+# ---------------------------------------------------------------- staging (PoneDev server)
+
+# Run a bash script on the staging server. -t gives it a terminal so sudo can
+# ask for the password (Docker there needs sudo) and prompts work. Paths are
+# passed in as variables; the script itself is sent quoted with printf %q.
+staging_run() {
+  local script="D=$STAGING_STACK; P=$STAGING_DATA; B=$STAGING_BACKUPS; F=${2:-}; S='${3:-}'
+$1"
+  ssh -t "$STAGING_HOST" "bash -c $(printf '%q' "$script")"
+}
+
+# Remote script that backs up staging (shared by staging:backup and deploy:staging).
+# Backups stay on the server, in a root-only directory (dumps hold user and baby data).
+staging_backup_script() {
+  cat <<'REMOTE'
+set -euo pipefail
+cd "$D"
+sudo -v
+sudo docker compose ps --status running -q db | grep -q . \
+  || { echo "xx The staging DB isn't running."; exit 1; }
+TS=$(date +%Y%m%d-%H%M%S)
+sudo mkdir -p -m 700 "$B"
+# One sudo for the whole pipeline, stdin from /dev/null: with sudo-rs (Ubuntu 26.04)
+# each sudo gets its own pty, and two in one pipeline plus docker reading the
+# terminal hang. The dump command reaches the container as $1, unexpanded.
+DUMP='MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqldump -uroot --single-transaction --routines --triggers "$MYSQL_DATABASE"'
+sudo bash -c 'set -o pipefail; umask 077; docker compose exec -T db sh -c "$1" < /dev/null | gzip > "$2"' _ "$DUMP" "$B/db-$TS.sql.gz" \
+  || { sudo rm -f "$B/db-$TS.sql.gz"; echo "xx Database dump failed."; exit 1; }
+sudo tar -czf "$B/uploads-$TS.tar.gz" -C "$P" uploads \
+  || { echo "xx Archiving uploaded photos failed (the DB dump was kept)."; exit 1; }
+# .env exists only on the server; kept for reference, never restored automatically.
+sudo cp .env "$B/env-$TS"
+sudo chmod 600 "$B/db-$TS.sql.gz" "$B/uploads-$TS.tar.gz" "$B/env-$TS"
+sudo gzip -t "$B/db-$TS.sql.gz" "$B/uploads-$TS.tar.gz"
+echo "==> Staging backup OK: $B/{db,uploads,env}-$TS"
+REMOTE
+}
+
+cmd_staging_backup() {
+  info "Backing up staging on $STAGING_HOST (sudo will ask for the server password)…"
+  staging_run "$(staging_backup_script)"$'\nsudo ls -lh "$B" | tail -n 4'
+}
+
+# Repo that holds each deployable service's source.
+staging_repo() {
+  case "$1" in
+    api) echo babyvora-backend ;;
+    admin) echo babyvora-admin ;;
+    website) echo babyvora-website ;;
+  esac
+}
+
+# Copy a repo's committed HEAD to <stack>/src/<repo> on the server. Extracted into a
+# fresh temp dir first, then rsync --delete, so files deleted locally go away there too.
+staging_copy() {
+  local repo="$1"
+  git -C "$ROOT_DIR/$repo" archive HEAD | ssh "$STAGING_HOST" \
+    "set -e; cd $STAGING_STACK; mkdir -p src/$repo; tmp=\$(mktemp -d src/.incoming.XXXXXX); tar -x -C \"\$tmp\"; rsync -a --delete \"\$tmp\"/ src/$repo/; rm -r \"\$tmp\""
+}
+
+# Deploy committed HEAD of the given services (default: all) to staging:
+# copy code + stack files, back up, rebuild, health check. One sudo password prompt.
+cmd_staging_deploy() {
+  local svcs="${*:-api admin website}" svc repo
+  for svc in $svcs; do
+    [ -n "$(staging_repo "$svc")" ] || die "Unknown service: $svc (use api, admin, website)."
+  done
+  git -C "$DEPLOY_DIR" cat-file -e HEAD:staging/compose.yml 2>/dev/null \
+    && git -C "$DEPLOY_DIR" cat-file -e HEAD:staging/Caddyfile 2>/dev/null \
+    || die "Commit babyvora-deploy/staging/ first: the stack files are deployed from HEAD too."
+
+  info "Deploying to staging ($STAGING_HOST), committed HEAD only:"
+  for svc in $svcs; do
+    repo="$(staging_repo "$svc")"
+    printf '   %-8s %s  %s\n' "$svc" "$(git -C "$ROOT_DIR/$repo" rev-parse --short HEAD)" \
+      "$(git -C "$ROOT_DIR/$repo" log -1 --format=%s)"
+    [ -z "$(git -C "$ROOT_DIR/$repo" status --porcelain)" ] \
+      || warn "$repo has uncommitted changes; they are NOT deployed."
+  done
+  [ -z "$(git -C "$DEPLOY_DIR" status --porcelain -- staging)" ] \
+    || warn "babyvora-deploy/staging has uncommitted changes; they are NOT deployed."
+  confirm "Deploy to staging? A staging backup is taken first."
+
+  info "Copying code (no sudo)…"
+  for svc in $svcs; do
+    repo="$(staging_repo "$svc")"
+    staging_copy "$repo" || die "Copying $repo failed; nothing was rebuilt."
+    printf '   %s\n' "$repo"
+  done
+  git -C "$DEPLOY_DIR" archive HEAD staging/compose.yml staging/Caddyfile staging/.env.example \
+    | ssh "$STAGING_HOST" "tar -x --strip-components=1 -C $STAGING_STACK" \
+    || die "Copying the stack files failed; nothing was rebuilt."
+  printf '   %s\n' "staging/ stack files"
+
+  info "Backing up, then rebuilding (sudo will ask for the server password)…"
+  local script
+  read -r -d '' script <<'REMOTE' || true
+echo "==> Building: $S"
+sudo docker compose build $S
+# Recreates only containers whose image or compose config changed.
+sudo docker compose up -d
+# Caddy runs with the admin API off, so a changed Caddyfile needs a restart.
+sudo docker compose restart caddy
+sudo docker image prune -f > /dev/null
+echo "==> Waiting for the API…"
+for i in $(seq 1 30); do
+  [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/ || true)" = "401" ] && break
+  sleep 2
+done
+FAIL=
+check() {
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' "$2" || true)
+  if [ "$code" = "$3" ]; then echo "   ok    $1 ($code)"; else echo "   FAIL  $1 (got $code, expected $3)"; FAIL=1; fi
+}
+check "admin panel  https://ponedev.tail2ec1f8.ts.net/" http://127.0.0.1:8080/ 200
+check "API          https://ponedev.tail2ec1f8.ts.net/api/" http://127.0.0.1:8080/api/ 401
+check "website      https://ponedev.tail2ec1f8.ts.net:8443/" http://127.0.0.1:8081/ 200
+[ -z "$FAIL" ] || { echo "xx Not healthy. See: cd $D && sudo docker compose logs api --tail 50"; exit 1; }
+echo "==> Staging deployed."
+REMOTE
+  staging_run "$(staging_backup_script)"$'\n'"$script" "" "$svcs"
+}
+
+cmd_staging_restore() {
+  local file="${1:-}"
+  if [ -n "$file" ] && ! [[ "$file" =~ ^db-[0-9]{8}-[0-9]{6}\.sql\.gz$ ]]; then
+    die "Expected a name like db-20261223-150000.sql.gz (as listed on the server)."
+  fi
+  info "Restoring staging on $STAGING_HOST (sudo will ask for the server password)…"
+  local script
+  read -r -d '' script <<'REMOTE' || true
+set -euo pipefail
+cd "$D"
+sudo -v
+if [ -z "$F" ]; then
+  files=$(sudo ls -1t "$B" 2>/dev/null | grep -E '^db-.*\.sql\.gz$' || true)
+  [ -n "$files" ] || { echo "xx No staging backups in $B. Run ./bv staging:backup first."; exit 1; }
+  PS3="Restore which backup? "
+  select F in $files; do [ -n "$F" ] && break; done
+fi
+sudo test -f "$B/$F" || { echo "xx Not found on the server: $B/$F"; exit 1; }
+sudo test -s "$B/$F" || { echo "xx $F is empty (a failed backup); delete it and pick another."; exit 1; }
+TS=${F#db-}; TS=${TS%.sql.gz}
+U="$B/uploads-$TS.tar.gz"
+echo "!! This overwrites the STAGING database with $F."
+if sudo test -f "$U"; then
+  echo "!! It also replaces all staging uploaded photos with uploads-$TS.tar.gz."
+else
+  echo "!! No matching photo archive; uploaded photos are left as they are."
+fi
+read -r -p "Type 'yes' to continue: " answer
+[ "$answer" = "yes" ] || { echo "xx Cancelled."; exit 1; }
+# One sudo for the pipeline (see staging:backup); the load command reaches the container as $1.
+LOAD='MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot "$MYSQL_DATABASE"'
+sudo bash -c 'set -o pipefail; gunzip -c "$2" | docker compose exec -T db sh -c "$1"' _ "$LOAD" "$B/$F" \
+  || { echo "xx Restoring the database failed; photos were not touched."; exit 1; }
+if sudo test -f "$U"; then
+  sudo find "$P/uploads" -mindepth 1 -delete
+  sudo tar -xzf "$U" -C "$P"
+fi
+sudo docker compose restart api
+echo "==> Staging restored from $TS."
+REMOTE
+  staging_run "$script" "$file"
 }
 
 # ---------------------------------------------------------------- mobile (native, not Docker)
@@ -314,6 +488,11 @@ ${BOLD}Deploy${RESET}
 ${BOLD}Mobile (native)${RESET}
   mobile:build            Build web assets + cap sync iOS
   xcode                   Open the iOS project in Xcode
+
+${BOLD}Staging (PoneDev server, over SSH)${RESET}
+  deploy:staging [svc..]  Deploy committed HEAD (api admin website; default all): back up, rebuild, check
+  staging:backup          Dump the staging DB, photos and .env on the server
+  staging:restore [file]  Restore a staging backup (e.g. db-20261223-150000.sql.gz)
 EOF
 }
 
@@ -342,6 +521,10 @@ ${BOLD}Babyvora${RESET}
  ${DIM}── Mobile (native) ────────────────${RESET}
   16) Build web + cap sync iOS
   17) Open in Xcode
+ ${DIM}── Staging (PoneDev server) ───────${RESET}
+  18) Backup staging DB + photos
+  19) Restore staging from backup
+  20) Deploy to staging (back up + rebuild)
 
    q) Quit
 EOF
@@ -365,6 +548,9 @@ EOF
     15) cmd_deploy_status ;;
     16) cmd_mobile_build ;;
     17) cmd_xcode ;;
+    18) cmd_staging_backup ;;
+    19) cmd_staging_restore ;;
+    20) cmd_staging_deploy ;;
     q|Q|"") exit 0 ;;
     *) die "Unknown choice: $choice" ;;
   esac
@@ -392,6 +578,9 @@ main() {
     deploy:status) cmd_deploy_status ;;
     mobile:build) cmd_mobile_build ;;
     xcode) cmd_xcode ;;
+    staging:backup) cmd_staging_backup ;;
+    staging:restore) cmd_staging_restore "$@" ;;
+    deploy:staging) cmd_staging_deploy "$@" ;;
     help|-h|--help) usage ;;
     *) usage; die "Unknown command: $cmd" ;;
   esac

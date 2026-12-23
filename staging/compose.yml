@@ -1,0 +1,94 @@
+# Staging stack on the PoneDev home server (Tailscale only, not production).
+# Lives at /opt/ponedev/stacks/babyvora/compose.yml; sources are copied into
+# ./src/<repo> from committed HEAD (git archive), never edited on the server.
+# Secrets come from ./.env next to this file (mode 600, written by hand on the
+# server, never copied from a Mac or committed). See .env.example.
+#
+# Every port binds to 127.0.0.1: Docker-published ports bypass UFW, so
+# loopback is what keeps them off the LAN. `tailscale serve` adds HTTPS and
+# makes them reachable on the tailnet only:
+#   https://ponedev.tail2ec1f8.ts.net/       -> caddy (127.0.0.1:8080): admin + /api
+#   https://ponedev.tail2ec1f8.ts.net:8443/  -> website (127.0.0.1:8081)
+name: babyvora-staging
+
+services:
+  db:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?set DB_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: ${DATABASE_NAME:?set DATABASE_NAME in .env}
+      # App user with rights on MYSQL_DATABASE only; the API never gets root.
+      MYSQL_USER: ${DATABASE_USERNAME:?set DATABASE_USERNAME in .env}
+      MYSQL_PASSWORD: ${DATABASE_PASSWORD:?set DATABASE_PASSWORD in .env}
+    volumes:
+      - /opt/ponedev/data/babyvora/mysql:/var/lib/mysql
+    # Loopback only, for DB tools on a Mac through an SSH tunnel
+    # (ssh -L 3307:127.0.0.1:3307 ponedev@100.97.103.40); not on the LAN or tailnet.
+    ports:
+      - "127.0.0.1:3307:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  api:
+    build:
+      context: ./src/babyvora-backend
+      target: prod
+    restart: unless-stopped
+    # Explicit list (no env_file) so the API gets only what it needs, not DB_ROOT_PASSWORD.
+    environment:
+      DATABASE_HOST: db
+      DATABASE_PORT: "3306"
+      DATABASE_NAME: ${DATABASE_NAME}
+      DATABASE_USERNAME: ${DATABASE_USERNAME}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
+      DEFAULT_ADMIN_USERNAME: ${DEFAULT_ADMIN_USERNAME:?set DEFAULT_ADMIN_USERNAME in .env}
+      DEFAULT_ADMIN_EMAIL: ${DEFAULT_ADMIN_EMAIL:?set DEFAULT_ADMIN_EMAIL in .env}
+      DEFAULT_ADMIN_PASSWORD: ${DEFAULT_ADMIN_PASSWORD:?set DEFAULT_ADMIN_PASSWORD in .env}
+      EXPOSE_RESET_TOKEN: ${EXPOSE_RESET_TOKEN:-false}
+      PURCHASES_TEST_MODE: ${PURCHASES_TEST_MODE:-true}
+      UPLOAD_DIR: /data/uploads
+    volumes:
+      # Diaper photos (babies' health data). Host dir owned by uid 1000 = node.
+      - /opt/ponedev/data/babyvora/uploads:/data/uploads
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Admin panel (static Angular build in nginx). Built with environment.prod.ts,
+  # so it calls the API at the relative /api/ on the same origin.
+  admin:
+    build:
+      context: ./src/babyvora-admin
+      target: prod
+    restart: unless-stopped
+    # No ports: reached only through caddy.
+
+  # Routes / -> admin and /api/* -> api. Loopback only; `tailscale serve`
+  # publishes it as https://ponedev.tail2ec1f8.ts.net/ on the tailnet.
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      - api
+      - admin
+
+  # Static marketing site; independent of the API.
+  website:
+    build:
+      context: ./src/babyvora-website
+      target: prod
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8081:80"

@@ -82,9 +82,40 @@ Not set up yet: the backend uses TypeORM `synchronize: true`. `./bv migrate` and
 `migration:run` / `migration:generate` npm scripts. Switch to migrations before
 the first production deploy, because `synchronize` can drop columns on a real database.
 
+## Staging (PoneDev server)
+
+A home server reachable only over Tailscale, with test data only; it is not production.
+`staging/` holds its `compose.yml`, `Caddyfile` and `.env.example`; on the server they
+live in `/opt/ponedev/stacks/babyvora/`, next to `src/<repo>` (committed `HEAD` of each
+repo, copied with `git archive`) and the hand-written `.env` (mode 600, never copied off
+the server). Data is in `/opt/ponedev/data/babyvora/{mysql,uploads}`. Every container port
+binds to `127.0.0.1`; `tailscale serve` adds HTTPS for the tailnet only:
+
+- `https://ponedev.tail2ec1f8.ts.net/`: admin panel, API under `/api/` (Caddy)
+- `https://ponedev.tail2ec1f8.ts.net:8443/`: marketing website
+
+The mobile app targets it with `npm run ios:staging` in `babyvora-frontend`; the
+phone needs the Tailscale app connected.
+
+`./bv deploy:staging [api admin website]` (default: all three) deploys **committed
+`HEAD` only**: it shows the commit of each repo, warns about uncommitted changes, and
+asks for confirmation. It then copies each repo with `git archive` + `rsync --delete`,
+plus `staging/compose.yml` and `Caddyfile` from this repo's `HEAD` (so commit `staging/`
+first). In one SSH session it takes a staging backup, rebuilds, runs `docker compose up -d`,
+restarts Caddy, and checks the admin panel, `/api` and the website. sudo asks for the
+server password once.
+
+`./bv staging:backup` connects over SSH (sudo asks for the server password) and writes
+`db-<timestamp>.sql.gz`, `uploads-<timestamp>.tar.gz` and `env-<timestamp>` to
+`/opt/ponedev/backups/babyvora/` on the server (root-only, files mode 600). Backups stay
+on the server. `./bv staging:restore [db-<timestamp>.sql.gz]` lists them, asks for
+confirmation, restores the DB and matching photos, and restarts the API; it never
+restores `.env`. Set `BV_STAGING_HOST` to override `ponedev@100.97.103.40`.
+There is no nightly staging backup; `deploy:staging` always takes one first.
+
 ## Deploy
 
-Not configured. `./bv build:prod` already builds the production images
+Production is not configured. `./bv build:prod` already builds the production images
 (`babyvora-api:local`, `babyvora-admin:local`) so the Dockerfiles stay verified.
 Before `./bv deploy` can be implemented, decide:
 
@@ -93,6 +124,6 @@ Before `./bv deploy` can be implemented, decide:
   or push to a registry (e.g. GHCR) and pull.
 - **Domain + HTTPS**: required for production (a reverse proxy such as Caddy in
   front of `api` and `admin`, serving the API under `/api`).
-- **Admin API URL**: `babyvora-admin/src/environments/environment.ts` hardcodes a
-  LAN IP; the production build needs the real API URL (or a relative `/api/`).
+- **Admin API URL**: done; the admin production build uses `environment.prod.ts`
+  with the relative `/api/`, so it needs the API on the same origin under `/api/`.
 - **Secrets**: production env lives on the server only, never in an image or repo.

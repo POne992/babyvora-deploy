@@ -7,4 +7,4 @@ Docker Compose dev stack and the `bv` ops script for the Babyvora workspace. Sib
 - Never print secrets. Don't run `docker compose config` without `--quiet` (it prints interpolated passwords); pass the MySQL password via the container's own env (`sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql ...'`), never on the host command line.
 - `backups/` holds real user and baby data: gitignored, directory mode 700, files mode 600. Never read, commit or upload them.
 - Production env files are off-limits for Claude; ask the user to handle them.
-- Deploy is intentionally unconfigured until a server/domain exists — see README "Deploy".
+- Production deploy is intentionally unconfigured until a server/domain exists — see README "Deploy". Staging (Tailscale-only PoneDev server, test data) lives in `staging/` and `./bv staging:*`; see README "Staging". Docker on that server needs sudo, so remote commands go through `staging_run` (`ssh -t`); the server's `.env` is written by the user, never read or copied by Claude.

@@ -3,3 +3,5 @@ backups/
 .env
 .env.*
 .DS_Store
+# Templates with names only, no values.
+!.env.example

@@ -1,0 +1,24 @@
+# Staging reverse proxy. Plain HTTP inside the box: `tailscale serve` in front
+# of 127.0.0.1:8080 terminates HTTPS (ts.net cert) and only the tailnet reaches it.
+#   https://ponedev.tail2ec1f8.ts.net/       -> admin panel
+#   https://ponedev.tail2ec1f8.ts.net/api/*  -> API (prefix stripped; the API has no global prefix)
+{
+	# No ACME/automatic HTTPS: certificates are Tailscale's job here.
+	auto_https off
+	admin off
+}
+
+:80 {
+	# Never write request bodies or headers (tokens, baby data) to logs.
+	log {
+		output discard
+	}
+
+	handle_path /api/* {
+		reverse_proxy api:3000
+	}
+
+	handle {
+		reverse_proxy admin:80
+	}
+}
