@@ -21,12 +21,18 @@ Babyvora/
 ## Usage
 
 ```sh
-./bv              # interactive menu
-./bv up           # or run a command directly
-./bv help         # list of commands
-./bv api          # rebuild + restart only the backend (DB is started if needed;
-                  # admin, mobile web and website keep running)
+./bv                  # interactive menu (shows "Local: n/5 running" at the top)
+./bv up               # or run a command directly
+./bv help             # full list of commands
+./bv restart api      # rebuild + restart one service (DB is started if needed;
+                      # the others keep running). `./bv api` still works.
+./bv mysql            # MySQL prompt on the local dev DB
+./bv clean            # free Docker disk space (unused images + build cache only)
 ```
+
+The menu shows the everyday commands. Rare ones are typed only: `shell`, `xcode`,
+`build:prod`, `deploy`. `migrate` / `migration:generate` show up in the menu
+(as `m` / `g`) once the backend has migration scripts.
 
 Tip: `alias bv="$HOME/Documents/Projects/Babyvora/babyvora-deploy/bv"` so it works from any folder.
 
@@ -94,8 +100,15 @@ binds to `127.0.0.1`; `tailscale serve` adds HTTPS for the tailnet only:
 - `https://ponedev.tail2ec1f8.ts.net/`: admin panel, API under `/api/` (Caddy)
 - `https://ponedev.tail2ec1f8.ts.net:8443/`: marketing website
 
-The mobile app targets it with `npm run ios:staging` in `babyvora-frontend`; the
-phone needs the Tailscale app connected.
+The mobile app targets it with `./bv mobile:staging` (or `npm run ios:staging` in
+`babyvora-frontend`); the phone needs the Tailscale app connected. `./bv mobile:build`
+builds for the local API. Both sync iOS and open Xcode.
+
+Everyday staging commands, all over SSH with one sudo password prompt each:
+`./bv staging:status` (containers + the same health check as a deploy),
+`./bv staging:logs [api|db|admin|caddy|website]` (Ctrl+C to stop) and
+`./bv staging:mysql` (MySQL prompt as the app user `babyvora`; edits apply at once,
+so back up first).
 
 `./bv deploy:staging [api admin website]` (default: all three) deploys **committed
 `HEAD` only**: it shows the commit of each repo, warns about uncommitted changes, and

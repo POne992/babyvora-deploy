@@ -18,6 +18,7 @@ STAGING_HOST="${BV_STAGING_HOST:-ponedev@100.97.103.40}"
 STAGING_STACK=/opt/ponedev/stacks/babyvora
 STAGING_DATA=/opt/ponedev/data/babyvora
 STAGING_BACKUPS=/opt/ponedev/backups/babyvora
+STAGING_SERVICES="api db admin caddy website"
 
 if [ -t 1 ]; then
   BOLD=$'\e[1m'; DIM=$'\e[2m'; RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; RESET=$'\e[0m'
@@ -63,11 +64,18 @@ db_running() {
   [ -n "$(compose ps --status running -q db 2>/dev/null)" ]
 }
 
+# pick_service [given] [choices]: echo the given service if it is one of the choices
+# (default: the local SERVICES), otherwise ask with a numbered list.
 pick_service() {
-  local svc
-  if [ -n "${1:-}" ]; then echo "$1"; return; fi
+  local given="${1:-}" choices="${2:-$SERVICES}" svc
+  if [ -n "$given" ]; then
+    case " $choices " in
+      *" $given "*) echo "$given"; return ;;
+      *) die "Unknown service: $given (one of: $choices)" ;;
+    esac
+  fi
   PS3="Service: "
-  select svc in $SERVICES; do
+  select svc in $choices; do
     [ -n "$svc" ] && { echo "$svc"; return; }
   done
 }
@@ -94,6 +102,10 @@ cmd_up() {
   compose up -d --build -V
   # shellcheck disable=SC2086
   remove_orphaned_volumes $old_volumes
+  print_urls
+}
+
+print_urls() {
   cat <<EOF
 
   ${BOLD}API${RESET}        http://localhost:3000   (LAN: http://<this-mac-ip>:3000)
@@ -112,18 +124,26 @@ cmd_db() {
   compose up -d db
 }
 
-cmd_api() {
+# Rebuild and recreate one service; the others keep running. MySQL is only restarted
+# (its data volume is kept); for the rest, MySQL is started first if needed.
+cmd_restart() {
   require_docker
-  # Make sure MySQL is up (no-op if it already is), then rebuild and recreate only
-  # the API container; admin, frontend, website and the DB are left untouched.
+  local svc; svc="$(pick_service "${1:-}")"
+  if [ "$svc" = "db" ]; then
+    info "Restarting MySQL (data is kept)…"
+    compose up -d --wait db
+    compose restart db
+    return
+  fi
   compose up -d --wait db
-  info "Rebuilding and restarting only the API…"
+  info "Rebuilding and restarting only $svc…"
   local old_volumes
-  old_volumes="$(anon_volumes api)"
-  compose up -d --build -V --force-recreate --no-deps api
+  old_volumes="$(anon_volumes "$svc")"
+  # -V: fresh node_modules volumes matching the new image.
+  compose up -d --build -V --force-recreate --no-deps "$svc"
   # shellcheck disable=SC2086
   remove_orphaned_volumes $old_volumes
-  info "API restarting on http://localhost:3000 — follow it with: ./bv logs api"
+  info "$svc restarting — follow it with: ./bv logs $svc"
 }
 
 cmd_down() {
@@ -135,6 +155,7 @@ cmd_down() {
 cmd_status() {
   require_docker
   compose ps
+  print_urls
 }
 
 cmd_logs() {
@@ -147,11 +168,19 @@ cmd_shell() {
   require_docker
   local svc; svc="$(pick_service "${1:-}")"
   if [ "$svc" = "db" ]; then
-    # Password comes from the container's env, so it never appears in the host's process list.
-    compose exec db sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot "$MYSQL_DATABASE"'
+    cmd_mysql
   else
     compose exec "$svc" sh
   fi
+}
+
+# MySQL prompt on the local dev DB. The password comes from the container's env,
+# so it never appears in the host's process list.
+cmd_mysql() {
+  require_docker
+  db_running || die "DB isn't running. Start it with './bv db'."
+  info "Local dev DB — type SQL (e.g. SHOW TABLES;), 'exit' to leave."
+  compose exec db sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot "$MYSQL_DATABASE"'
 }
 
 cmd_rebuild() {
@@ -159,6 +188,21 @@ cmd_rebuild() {
   info "Rebuilding dev images from scratch…"
   compose build --pull --no-cache
   info "Done. Run './bv up' to start with the new images."
+}
+
+# Free disk space Docker Desktop accumulates with every rebuild. Removes only
+# untagged images and build cache — no containers, no volumes (DB data stays).
+cmd_clean() {
+  require_docker
+  docker system df
+  echo
+  warn "This removes unused (untagged) images and the build cache for ALL Docker"
+  warn "projects on this Mac. Containers and volumes (your DB data) are not touched."
+  confirm "Free the space?"
+  docker image prune -f
+  docker builder prune -f
+  info "Done. Space now:"
+  docker system df
 }
 
 # ---------------------------------------------------------------- database
@@ -373,6 +417,14 @@ for i in $(seq 1 30); do
   [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/ || true)" = "401" ] && break
   sleep 2
 done
+REMOTE
+  staging_run "$(staging_backup_script)"$'\n'"$script"$'\n'"$(staging_health_script)"$'\necho "==> Staging deployed."' "" "$svcs"
+}
+
+# Remote snippet: check the three public entry points through the same loopback
+# ports tailscale serve uses. Exits 1 if any is unhealthy.
+staging_health_script() {
+  cat <<'REMOTE'
 FAIL=
 check() {
   local code
@@ -382,10 +434,32 @@ check() {
 check "admin panel  https://ponedev.tail2ec1f8.ts.net/" http://127.0.0.1:8080/ 200
 check "API          https://ponedev.tail2ec1f8.ts.net/api/" http://127.0.0.1:8080/api/ 401
 check "website      https://ponedev.tail2ec1f8.ts.net:8443/" http://127.0.0.1:8081/ 200
-[ -z "$FAIL" ] || { echo "xx Not healthy. See: cd $D && sudo docker compose logs api --tail 50"; exit 1; }
-echo "==> Staging deployed."
+[ -z "$FAIL" ] || { echo "xx Not healthy. See: ./bv staging:logs api"; exit 1; }
 REMOTE
-  staging_run "$(staging_backup_script)"$'\n'"$script" "" "$svcs"
+}
+
+cmd_staging_status() {
+  info "Staging status on $STAGING_HOST (sudo will ask for the server password)…"
+  staging_run 'set -euo pipefail
+cd "$D"
+sudo docker compose ps --format "table {{.Service}}\t{{.Status}}"
+echo "==> Health:"
+'"$(staging_health_script)"
+}
+
+
+cmd_staging_logs() {
+  local svc; svc="$(pick_service "${1:-}" "$STAGING_SERVICES")"
+  info "Following staging $svc logs (Ctrl+C to stop; sudo will ask for the server password)…"
+  # svc is validated against STAGING_SERVICES, so it is safe to splice in.
+  staging_run "cd \"\$D\" && sudo docker compose logs -f --tail 200 $svc"
+}
+
+# MySQL prompt on the staging DB as the app user (not root). Edits apply immediately.
+cmd_staging_mysql() {
+  info "Staging DB as user babyvora — type SQL (e.g. SHOW TABLES;), 'exit' to leave."
+  warn "Changes apply immediately. Take ./bv staging:backup before editing anything."
+  staging_run 'cd "$D" && sudo docker compose exec db sh -c '"'"'MYSQL_PWD="$MYSQL_PASSWORD" mysql -u"$MYSQL_USER" "$MYSQL_DATABASE"'"'"
 }
 
 cmd_staging_restore() {
@@ -449,9 +523,17 @@ use_frontend_node() {
   info "Using Node $(node -v)"
 }
 
+# Build the app against the local dev API (LAN IP in environment.prod.ts), sync iOS, open Xcode.
 cmd_mobile_build() {
-  info "Building web assets and syncing to iOS (runs natively, not in Docker)…"
-  ( use_frontend_node && npx ng build && npx cap sync ios )
+  info "Building the app for the LOCAL API, syncing iOS, opening Xcode…"
+  ( use_frontend_node && npx ng build && npx cap sync ios && npx cap open ios )
+}
+
+# Same, against staging (environment.staging.ts). The phone needs Tailscale on.
+cmd_mobile_staging() {
+  info "Building the app for STAGING (ponedev.tail2ec1f8.ts.net), syncing iOS, opening Xcode…"
+  ( use_frontend_node && npx ng build --configuration staging && npx cap sync ios && npx cap open ios )
+  info "The phone needs the Tailscale app connected to reach staging."
 }
 
 cmd_xcode() {
@@ -464,67 +546,94 @@ usage() {
   cat <<EOF
 ${BOLD}Usage:${RESET} ./bv [command]    (no command = interactive menu)
 
-${BOLD}Local${RESET}
+${BOLD}Local (your Mac)${RESET}
   up                      Start everything (dev, hot reload)
   db                      Start only MySQL
-  api                     Rebuild + restart only the backend (API)
+  restart [service]       Rebuild + restart one service (db|api|admin|frontend|website)
   down                    Stop all containers (keeps DB data)
-  status                  Show container status
-  logs [service]          Follow logs (db|api|admin|frontend|website)
-  shell [service]         Shell into a container (db opens a mysql prompt)
-  rebuild                 Rebuild dev images from scratch
+  status                  Container status + URLs
+  logs [service]          Follow logs
+  shell [service]         Shell into a container (db opens the mysql prompt)
 
-${BOLD}Database${RESET}
-  migrate                 Back up, then run pending migrations
-  migration:generate NAME Generate a migration from entity changes
+${BOLD}Local database${RESET}
+  mysql                   MySQL prompt on the local dev DB
   backup                  Dump the dev DB and uploaded photos to backups/
   restore [file.sql]      Restore a dump (and its photo archive) into the dev DB
+  migrate                 Back up, then run pending migrations (once set up)
+  migration:generate NAME Generate a migration from entity changes (once set up)
 
-${BOLD}Deploy${RESET}
-  build:prod              Build production images locally
-  deploy                  Deploy backend + admin (not configured yet)
-  deploy:status           Production status / logs (not configured yet)
-
-${BOLD}Mobile (native)${RESET}
-  mobile:build            Build web assets + cap sync iOS
-  xcode                   Open the iOS project in Xcode
-
-${BOLD}Staging (PoneDev server, over SSH)${RESET}
+${BOLD}Staging (PoneDev server, over SSH; sudo asks for the server password)${RESET}
   deploy:staging [svc..]  Deploy committed HEAD (api admin website; default all): back up, rebuild, check
+  staging:status          Container status + health check
+  staging:logs [service]  Follow logs (api|db|admin|caddy|website)
+  staging:mysql           MySQL prompt on the staging DB (app user)
   staging:backup          Dump the staging DB, photos and .env on the server
   staging:restore [file]  Restore a staging backup (e.g. db-20261223-150000.sql.gz)
+
+${BOLD}Mobile (iOS, native)${RESET}
+  mobile:build            Build for the local API, sync iOS, open Xcode
+  mobile:staging          Build for staging, sync iOS, open Xcode
+  xcode                   Only open the iOS project in Xcode
+
+${BOLD}Maintenance${RESET}
+  rebuild                 Rebuild dev images from scratch
+  clean                   Free Docker disk space (unused images, build cache)
+  build:prod              Build production images locally (checks the Dockerfiles)
+  deploy                  Production deploy (not configured yet)
 EOF
 }
 
+# One-line summary at the top of the menu; never fails the menu.
+menu_status() {
+  if ! docker info >/dev/null 2>&1; then
+    printf '%s' "${YELLOW}Docker isn't running${RESET}"
+  elif [ ! -f "$DEV_ENV" ]; then
+    printf '%s' "${YELLOW}Missing babyvora-backend/.env.dev${RESET}"
+  else
+    local running total
+    running="$(compose ps --status running -q 2>/dev/null | wc -l | tr -d ' ')"
+    total="$(echo $SERVICES | wc -w | tr -d ' ')"
+    printf '%s' "Local: $running/$total running ${DIM}·${RESET} Docker OK"
+  fi
+}
+
 menu() {
+  local migrations=""
+  backend_has_script "migration:run" && migrations=1
   cat <<EOF
 
-${BOLD}Babyvora${RESET}
- ${DIM}── Local ──────────────────────────${RESET}
-   1) Start everything (dev, hot reload)
+${BOLD}Babyvora${RESET}   $(menu_status)
+
+ ${DIM}── Local (your Mac) ──────────────${RESET}
+   1) Start everything
    2) Start only DB
-   3) Restart only backend (API)
+   3) Rebuild + restart a service
    4) Stop
-   5) Status
+   5) Status + URLs
    6) Logs
-   7) Shell into container
-   8) Rebuild images
- ${DIM}── Database ───────────────────────${RESET}
-   9) Run migrations
-  10) Generate migration
-  11) Backup DB + photos
-  12) Restore DB from backup
- ${DIM}── Deploy ─────────────────────────${RESET}
-  13) Build production images
-  14) Deploy backend + admin ${DIM}(not configured)${RESET}
-  15) Deploy status / prod logs ${DIM}(not configured)${RESET}
- ${DIM}── Mobile (native) ────────────────${RESET}
-  16) Build web + cap sync iOS
-  17) Open in Xcode
- ${DIM}── Staging (PoneDev server) ───────${RESET}
-  18) Backup staging DB + photos
-  19) Restore staging from backup
-  20) Deploy to staging (back up + rebuild)
+ ${DIM}── Local database ────────────────${RESET}
+   7) Open local DB (mysql prompt)
+   8) Backup DB + photos
+   9) Restore from backup
+EOF
+  [ -n "$migrations" ] && cat <<EOF
+   m) Run migrations
+   g) Generate migration
+EOF
+  cat <<EOF
+ ${DIM}── Staging (PoneDev) ─────────────${RESET}
+  10) Deploy to staging
+  11) Status + health check
+  12) Logs
+  13) Open staging DB (mysql prompt)
+  14) Backup
+  15) Restore
+ ${DIM}── Mobile (iOS) ──────────────────${RESET}
+  16) App for local API   ${DIM}(build → sync iOS → open Xcode)${RESET}
+  17) App for staging     ${DIM}(build → sync iOS → open Xcode)${RESET}
+ ${DIM}── Maintenance ───────────────────${RESET}
+  18) Rebuild images from scratch
+  19) Free Docker disk space
 
    q) Quit
 EOF
@@ -533,24 +642,25 @@ EOF
   case "$choice" in
     1) cmd_up ;;
     2) cmd_db ;;
-    3) cmd_api ;;
+    3) cmd_restart ;;
     4) cmd_down ;;
     5) cmd_status ;;
     6) cmd_logs ;;
-    7) cmd_shell ;;
-    8) cmd_rebuild ;;
-    9) cmd_migrate ;;
-    10) cmd_migration_generate ;;
-    11) cmd_backup ;;
-    12) cmd_restore ;;
-    13) cmd_build_prod ;;
-    14) cmd_deploy ;;
-    15) cmd_deploy_status ;;
+    7) cmd_mysql ;;
+    8) cmd_backup ;;
+    9) cmd_restore ;;
+    m|M) if [ -n "$migrations" ]; then cmd_migrate; else die "Unknown choice: $choice"; fi ;;
+    g|G) if [ -n "$migrations" ]; then cmd_migration_generate; else die "Unknown choice: $choice"; fi ;;
+    10) cmd_staging_deploy ;;
+    11) cmd_staging_status ;;
+    12) cmd_staging_logs ;;
+    13) cmd_staging_mysql ;;
+    14) cmd_staging_backup ;;
+    15) cmd_staging_restore ;;
     16) cmd_mobile_build ;;
-    17) cmd_xcode ;;
-    18) cmd_staging_backup ;;
-    19) cmd_staging_restore ;;
-    20) cmd_staging_deploy ;;
+    17) cmd_mobile_staging ;;
+    18) cmd_rebuild ;;
+    19) cmd_clean ;;
     q|Q|"") exit 0 ;;
     *) die "Unknown choice: $choice" ;;
   esac
@@ -561,26 +671,38 @@ main() {
   [ $# -gt 0 ] && shift
   case "$cmd" in
     "") menu ;;
+    # local
     up) cmd_up ;;
     db) cmd_db ;;
-    api) cmd_api ;;
+    restart) cmd_restart "$@" ;;
+    api) cmd_restart api ;;   # older name, kept as a shortcut
     down) cmd_down ;;
     status|ps) cmd_status ;;
     logs) cmd_logs "$@" ;;
     shell) cmd_shell "$@" ;;
-    rebuild) cmd_rebuild ;;
-    migrate) cmd_migrate ;;
-    migration:generate) cmd_migration_generate "$@" ;;
+    # local database
+    mysql) cmd_mysql ;;
     backup) cmd_backup ;;
     restore) cmd_restore "$@" ;;
+    migrate) cmd_migrate ;;
+    migration:generate) cmd_migration_generate "$@" ;;
+    # staging
+    deploy:staging) cmd_staging_deploy "$@" ;;
+    staging:status) cmd_staging_status ;;
+    staging:logs) cmd_staging_logs "$@" ;;
+    staging:mysql) cmd_staging_mysql ;;
+    staging:backup) cmd_staging_backup ;;
+    staging:restore) cmd_staging_restore "$@" ;;
+    # mobile
+    mobile:build) cmd_mobile_build ;;
+    mobile:staging) cmd_mobile_staging ;;
+    xcode) cmd_xcode ;;
+    # maintenance
+    rebuild) cmd_rebuild ;;
+    clean) cmd_clean ;;
     build:prod) cmd_build_prod ;;
     deploy) cmd_deploy ;;
     deploy:status) cmd_deploy_status ;;
-    mobile:build) cmd_mobile_build ;;
-    xcode) cmd_xcode ;;
-    staging:backup) cmd_staging_backup ;;
-    staging:restore) cmd_staging_restore "$@" ;;
-    deploy:staging) cmd_staging_deploy "$@" ;;
     help|-h|--help) usage ;;
     *) usage; die "Unknown command: $cmd" ;;
   esac
