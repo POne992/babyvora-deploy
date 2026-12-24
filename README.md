@@ -16,7 +16,7 @@ Babyvora/
 
 - Docker Desktop
 - `babyvora-backend/.env.dev`: the stack reads DB credentials from it (see below)
-- Node + Xcode only for the native mobile commands
+- Node + Xcode (iOS) or Android Studio (Android) only for the native mobile commands
 
 ## Usage
 
@@ -30,7 +30,7 @@ Babyvora/
 ./bv clean            # free Docker disk space (unused images + build cache only)
 ```
 
-The menu shows the everyday commands. Rare ones are typed only: `shell`, `xcode`,
+The menu shows the everyday commands. Rare ones are typed only: `shell`, `xcode`, `studio`,
 `build:prod`, `deploy`. `migrate` / `migration:generate` show up in the menu
 (as `m` / `g`) once the backend has migration scripts.
 
@@ -102,7 +102,8 @@ binds to `127.0.0.1`; `tailscale serve` adds HTTPS for the tailnet only:
 
 The mobile app targets it with `./bv mobile:staging` (or `npm run ios:staging` in
 `babyvora-frontend`); the phone needs the Tailscale app connected. `./bv mobile:build`
-builds for the local API. Both sync iOS and open Xcode.
+builds for the local API. Both sync iOS and open Xcode. `./bv android:staging` and
+`./bv android:build` do the same for Android and open Android Studio.
 
 Everyday staging commands, all over SSH with one sudo password prompt each:
 `./bv staging:status` (containers + the same health check as a deploy),

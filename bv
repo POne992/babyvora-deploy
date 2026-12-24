@@ -540,6 +540,26 @@ cmd_xcode() {
   ( use_frontend_node && npx cap open ios )
 }
 
+# Android: same builds, synced into babyvora-frontend/android and opened in Android Studio.
+# The local API is plain HTTP; android/app/src/main/res/xml/network_security_config.xml
+# allows cleartext only to the LAN IP in the environment files, so keep both in step.
+# BV_LOCAL_HTTP_API=1 serves the app from http://localhost (see capacitor.config.ts), else
+# the WebView blocks the API's http:// images. Switching to/from staging logs you out.
+cmd_android_build() {
+  info "Building the app for the LOCAL API, syncing Android, opening Android Studio…"
+  ( use_frontend_node && npx ng build && BV_LOCAL_HTTP_API=1 npx cap sync android && npx cap open android )
+}
+
+cmd_android_staging() {
+  info "Building the app for STAGING (ponedev.tail2ec1f8.ts.net), syncing Android, opening Android Studio…"
+  ( use_frontend_node && npx ng build --configuration staging && npx cap sync android && npx cap open android )
+  info "The phone needs the Tailscale app connected to reach staging."
+}
+
+cmd_studio() {
+  ( use_frontend_node && npx cap open android )
+}
+
 # ---------------------------------------------------------------- menu
 
 usage() {
@@ -570,10 +590,13 @@ ${BOLD}Staging (PoneDev server, over SSH; sudo asks for the server password)${RE
   staging:backup          Dump the staging DB, photos and .env on the server
   staging:restore [file]  Restore a staging backup (e.g. db-20261223-150000.sql.gz)
 
-${BOLD}Mobile (iOS, native)${RESET}
+${BOLD}Mobile (native)${RESET}
   mobile:build            Build for the local API, sync iOS, open Xcode
   mobile:staging          Build for staging, sync iOS, open Xcode
   xcode                   Only open the iOS project in Xcode
+  android:build           Build for the local API, sync Android, open Android Studio
+  android:staging         Build for staging, sync Android, open Android Studio
+  studio                  Only open the Android project in Android Studio
 
 ${BOLD}Maintenance${RESET}
   rebuild                 Rebuild dev images from scratch
@@ -628,9 +651,11 @@ EOF
   13) Open staging DB (mysql prompt)
   14) Backup
   15) Restore
- ${DIM}── Mobile (iOS) ──────────────────${RESET}
-  16) App for local API   ${DIM}(build → sync iOS → open Xcode)${RESET}
-  17) App for staging     ${DIM}(build → sync iOS → open Xcode)${RESET}
+ ${DIM}── Mobile ────────────────────────${RESET}
+  16) iOS for local API   ${DIM}(build → sync iOS → open Xcode)${RESET}
+  17) iOS for staging     ${DIM}(build → sync iOS → open Xcode)${RESET}
+  20) Android for local API ${DIM}(build → sync Android → open Android Studio)${RESET}
+  21) Android for staging ${DIM}(build → sync Android → open Android Studio)${RESET}
  ${DIM}── Maintenance ───────────────────${RESET}
   18) Rebuild images from scratch
   19) Free Docker disk space
@@ -661,6 +686,8 @@ EOF
     17) cmd_mobile_staging ;;
     18) cmd_rebuild ;;
     19) cmd_clean ;;
+    20) cmd_android_build ;;
+    21) cmd_android_staging ;;
     q|Q|"") exit 0 ;;
     *) die "Unknown choice: $choice" ;;
   esac
@@ -697,6 +724,9 @@ main() {
     mobile:build) cmd_mobile_build ;;
     mobile:staging) cmd_mobile_staging ;;
     xcode) cmd_xcode ;;
+    android:build) cmd_android_build ;;
+    android:staging) cmd_android_staging ;;
+    studio) cmd_studio ;;
     # maintenance
     rebuild) cmd_rebuild ;;
     clean) cmd_clean ;;
