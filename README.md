@@ -105,6 +105,12 @@ The mobile app targets it with `./bv mobile:staging` (or `npm run ios:staging` i
 builds for the local API. Both sync iOS and open Xcode. `./bv android:staging` and
 `./bv android:build` do the same for Android and open Android Studio.
 
+`./bv staging:open` opens the staging apps on this Mac (Tailscale must be connected):
+the admin panel and website in the browser, straight from the server, plus the mobile
+app at `http://localhost:8101`. The mobile app is served natively from your working copy
+with live reload, but uses the staging API and data. Ctrl+C stops it. It doesn't need
+Docker and can run next to `./bv up`.
+
 Everyday staging commands, all over SSH with one sudo password prompt each:
 `./bv staging:status` (containers + the same health check as a deploy),
 `./bv staging:logs [api|db|admin|caddy|website]` (Ctrl+C to stop) and

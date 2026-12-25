@@ -19,6 +19,9 @@ STAGING_STACK=/opt/ponedev/stacks/babyvora
 STAGING_DATA=/opt/ponedev/data/babyvora
 STAGING_BACKUPS=/opt/ponedev/backups/babyvora
 STAGING_SERVICES="api db admin caddy website"
+STAGING_URL=https://ponedev.tail2ec1f8.ts.net
+# Not 8100: the local stack's mobile web uses it, and a separate origin keeps logins apart.
+STAGING_WEB_PORT=8101
 
 if [ -t 1 ]; then
   BOLD=$'\e[1m'; DIM=$'\e[2m'; RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; RESET=$'\e[0m'
@@ -536,6 +539,30 @@ cmd_mobile_staging() {
   info "The phone needs the Tailscale app connected to reach staging."
 }
 
+# Use staging from this Mac: open the admin panel and website (they run on the server)
+# and serve the mobile app here, with live reload, against the staging API.
+cmd_staging_open() {
+  local code
+  code="$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$STAGING_URL/api/" || true)"
+  [ "$code" = "401" ] \
+    || die "Can't reach the staging API (got $code, expected 401). Is Tailscale connected and the server on? See: ./bv staging:status"
+  if lsof -nP -iTCP:"$STAGING_WEB_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+    die "Port $STAGING_WEB_PORT is already in use. Is ./bv staging:open running in another terminal?"
+  fi
+  cat <<EOF
+
+  ${BOLD}Admin${RESET}      $STAGING_URL/
+  ${BOLD}Website${RESET}    $STAGING_URL:8443/
+  ${BOLD}Mobile web${RESET} http://localhost:$STAGING_WEB_PORT   ${DIM}(your working copy, staging API and data)${RESET}
+
+EOF
+  open "$STAGING_URL/" "$STAGING_URL:8443/"
+  info "Starting the mobile app; it opens in the browser once compiled. Ctrl+C stops it."
+  # Development build options (fast, source maps) with the staging environment file.
+  ( use_frontend_node && npx ng serve --build-target app:build:staging,development \
+      --host localhost --port "$STAGING_WEB_PORT" --open )
+}
+
 cmd_xcode() {
   ( use_frontend_node && npx cap open ios )
 }
@@ -584,6 +611,7 @@ ${BOLD}Local database${RESET}
 
 ${BOLD}Staging (PoneDev server, over SSH; sudo asks for the server password)${RESET}
   deploy:staging [svc..]  Deploy committed HEAD (api admin website; default all): back up, rebuild, check
+  staging:open            Open admin + website, run the mobile app in the browser against staging
   staging:status          Container status + health check
   staging:logs [service]  Follow logs (api|db|admin|caddy|website)
   staging:mysql           MySQL prompt on the staging DB (app user)
@@ -651,6 +679,7 @@ EOF
   13) Open staging DB (mysql prompt)
   14) Backup
   15) Restore
+  22) Open staging apps on this Mac ${DIM}(admin, website, mobile web)${RESET}
  ${DIM}── Mobile ────────────────────────${RESET}
   16) iOS for local API   ${DIM}(build → sync iOS → open Xcode)${RESET}
   17) iOS for staging     ${DIM}(build → sync iOS → open Xcode)${RESET}
@@ -688,6 +717,7 @@ EOF
     19) cmd_clean ;;
     20) cmd_android_build ;;
     21) cmd_android_staging ;;
+    22) cmd_staging_open ;;
     q|Q|"") exit 0 ;;
     *) die "Unknown choice: $choice" ;;
   esac
@@ -715,6 +745,7 @@ main() {
     migration:generate) cmd_migration_generate "$@" ;;
     # staging
     deploy:staging) cmd_staging_deploy "$@" ;;
+    staging:open) cmd_staging_open ;;
     staging:status) cmd_staging_status ;;
     staging:logs) cmd_staging_logs "$@" ;;
     staging:mysql) cmd_staging_mysql ;;
